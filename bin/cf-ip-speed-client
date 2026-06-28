@@ -1,0 +1,526 @@
+#!/usr/bin/env sh
+set -eu
+
+APP_NAME="cf-ip-speed-client"
+DATA_DIR="${DATA_DIR:-/data}"
+CONF_DIR="${CONF_DIR:-/app/conf}"
+WORKER_URL="${WORKER_URL:-https://cf.6610000.xyz}"
+STATE_FILE="${STATE_FILE:-$DATA_DIR/state.json}"
+LOG_FILE="${LOG_FILE:-$DATA_DIR/client.log}"
+CFST_LOG="${CFST_LOG:-$DATA_DIR/cfst.log}"
+WORKDIR="${WORKDIR:-$DATA_DIR/work}"
+IP_FILE="${IP_FILE:-$CONF_DIR/ip.txt}"
+IP_V6_FILE="${IP_V6_FILE:-$CONF_DIR/ip-v6.txt}"
+DEFAULT_DOWNLOAD_URL="${WORKER_URL%/}/__speedtest?bytes=104857600"
+DOWNLOAD_URL="${DOWNLOAD_URL:-$DEFAULT_DOWNLOAD_URL}"
+CFST_ARGS="${CFST_ARGS:--n 60 -t 4 -dn 8 -dt 15 -tlr 0 -p 8}"
+IP_MODE="${IP_MODE:-v4}"
+UPLOAD_ENABLED="${UPLOAD_ENABLED:-1}"
+STRICT_DIRECT="${STRICT_DIRECT:-0}"
+ENABLED="${ENABLED:-1}"
+SCHEDULE_MODE="${SCHEDULE_MODE:-interval}"
+INTERVAL_HOURS="${INTERVAL_HOURS:-6}"
+DAILY_HOUR="${DAILY_HOUR:-3}"
+DAILY_MINUTE="${DAILY_MINUTE:-0}"
+
+mkdir -p "$DATA_DIR" "$WORKDIR"
+
+log() {
+  ts="$(date '+%Y-%m-%d %H:%M:%S%z')"
+  printf '%s %s\n' "$ts" "$*" | tee -a "$LOG_FILE" >&2
+}
+
+die() {
+  log "ERROR: $*"
+  exit 1
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "missing command: $1"
+}
+
+ensure_state() {
+  if [ ! -f "$STATE_FILE" ]; then
+    printf '{}\n' > "$STATE_FILE"
+  fi
+}
+
+json_get() {
+  key="$1"
+  ensure_state
+  jq -r --arg key "$key" '.[$key] // empty' "$STATE_FILE"
+}
+
+json_set_many() {
+  tmp="${STATE_FILE}.tmp"
+  ensure_state
+  jq "$@" "$STATE_FILE" > "$tmp"
+  mv "$tmp" "$STATE_FILE"
+}
+
+nickname() {
+  if [ -n "${NICKNAME:-}" ]; then
+    printf '%s' "$NICKNAME"
+    return
+  fi
+  json_get nickname
+}
+
+device_id() {
+  if [ -n "${DEVICE_ID:-}" ]; then
+    printf '%s' "$DEVICE_ID"
+    return
+  fi
+  json_get device_id
+}
+
+device_token() {
+  if [ -n "${DEVICE_TOKEN:-}" ]; then
+    printf '%s' "$DEVICE_TOKEN"
+    return
+  fi
+  json_get device_token
+}
+
+hostname_value() {
+  hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || printf 'docker'
+}
+
+register_device() {
+  need_cmd curl
+  need_cmd jq
+
+  current_device_id="$(device_id)"
+  current_device_token="$(device_token)"
+  if [ -n "$current_device_id" ] && [ -n "$current_device_token" ]; then
+    log "already registered: $current_device_id"
+    return 0
+  fi
+
+  nick="$(nickname)"
+  [ -n "$nick" ] || die "NICKNAME is required for first registration"
+
+  payload="$(jq -nc \
+    --arg nickname "$nick" \
+    --arg device_name "$(hostname_value)" \
+    '{nickname:$nickname, device_name:$device_name}')"
+
+  response="$(curl -fsS -X POST "${WORKER_URL%/}/api/public/register" \
+    -H 'Content-Type: application/json' \
+    --data-binary "$payload")" || die "register request failed"
+
+  new_device_id="$(printf '%s' "$response" | jq -r '.device_id // empty')"
+  new_device_token="$(printf '%s' "$response" | jq -r '.device_token // empty')"
+  [ -n "$new_device_id" ] && [ -n "$new_device_token" ] || die "register failed: $response"
+
+  json_set_many \
+    --arg nickname "$nick" \
+    --arg device_id "$new_device_id" \
+    --arg device_token "$new_device_token" \
+    '.nickname=$nickname | .device_id=$device_id | .device_token=$device_token'
+
+  log "registered: $new_device_id"
+}
+
+default_interface() {
+  ip_version="${1:-v4}"
+  if [ "$ip_version" = "v6" ]; then
+    ip -6 route show default 2>/dev/null | awk '{ for (i=1; i<=NF; i++) if ($i=="dev") { print $(i+1); exit } }'
+  else
+    ip route show default 2>/dev/null | awk '{ for (i=1; i<=NF; i++) if ($i=="dev") { print $(i+1); exit } }'
+  fi
+}
+
+ipv6_source_address() {
+  interface="$1"
+  [ -n "$interface" ] || return 0
+  ip -6 addr show dev "$interface" scope global 2>/dev/null |
+    awk '/inet6 / { split($2, address, "/"); print address[1]; exit }'
+}
+
+has_ipv6_route() {
+  default_if="$(default_interface v6)"
+  ipv6_source="$(ipv6_source_address "$default_if")"
+  if [ -n "$ipv6_source" ]; then
+    ip -6 route get 2606:4700::6810:85e5 from "$ipv6_source" >/dev/null 2>&1
+  else
+    ip -6 route get 2606:4700::6810:85e5 >/dev/null 2>&1
+  fi
+}
+
+detect_direct() {
+  target_ip="$1"
+  ip_version="${2:-v4}"
+  default_if="$(default_interface "$ip_version")"
+  route_interface=""
+  ipv6_source=""
+
+  if [ "$ip_version" = "v6" ]; then
+    ipv6_source="$(ipv6_source_address "$default_if")"
+    if [ -n "$ipv6_source" ]; then
+      route_interface="$(ip -6 route get "$target_ip" from "$ipv6_source" 2>/dev/null | awk '{ for (i=1; i<=NF; i++) if ($i=="dev") { print $(i+1); exit } }')"
+    else
+      route_interface="$(ip -6 route get "$target_ip" 2>/dev/null | awk '{ for (i=1; i<=NF; i++) if ($i=="dev") { print $(i+1); exit } }')"
+    fi
+    curl_family="-6"
+  else
+    route_interface="$(ip route get "$target_ip" 2>/dev/null | awk '{ for (i=1; i<=NF; i++) if ($i=="dev") { print $(i+1); exit } }')"
+    curl_family="-4"
+  fi
+  [ -n "$route_interface" ] || route_interface="$default_if"
+
+  if [ "$ip_version" = "v6" ] && [ -n "$ipv6_source" ]; then
+    egress_meta="$(curl "$curl_family" --interface "$ipv6_source" -fsS --max-time 8 https://ipinfo.io/json 2>/dev/null || true)"
+  else
+    egress_meta="$(curl "$curl_family" -fsS --max-time 8 https://ipinfo.io/json 2>/dev/null || true)"
+  fi
+
+  egress_ip="$(printf '%s' "$egress_meta" | jq -r '.ip // empty' 2>/dev/null || true)"
+  egress_region="$(printf '%s' "$egress_meta" | jq -r '.region // empty' 2>/dev/null || true)"
+  egress_city="$(printf '%s' "$egress_meta" | jq -r '.city // empty' 2>/dev/null || true)"
+  egress_country="$(printf '%s' "$egress_meta" | jq -r '.country // empty' 2>/dev/null || true)"
+  egress_org="$(printf '%s' "$egress_meta" | jq -r '.org // empty' 2>/dev/null || true)"
+  egress_asn="$(printf '%s' "$egress_org" | sed -n 's/^AS\([0-9][0-9]*\).*/\1/p')"
+
+  if [ -z "$egress_ip" ]; then
+    if [ "$ip_version" = "v6" ]; then
+      if [ -n "$ipv6_source" ]; then
+        egress_ip="$(curl -6 --interface "$ipv6_source" -fsS --max-time 8 https://api6.ipify.org 2>/dev/null || true)"
+      else
+        egress_ip="$(curl -6 -fsS --max-time 8 https://api6.ipify.org 2>/dev/null || true)"
+      fi
+    else
+      egress_ip="$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)"
+    fi
+  fi
+
+  warnings_file="${WORKDIR}/warnings-${ip_version}.json"
+  printf '[]\n' > "$warnings_file"
+  proxy_suspected="false"
+
+  case "$route_interface" in
+    tun*|utun*|clash*|mihomo*|sing-box*|wg*|tailscale*|zerotier*|nikki*)
+      proxy_suspected="true"
+      jq '. + ["route interface looks like a proxy tunnel"]' "$warnings_file" > "${warnings_file}.tmp" && mv "${warnings_file}.tmp" "$warnings_file"
+      ;;
+  esac
+
+  if [ -n "$default_if" ] && [ -n "$route_interface" ] && [ "$route_interface" != "$default_if" ]; then
+    proxy_suspected="true"
+    jq '. + ["route interface differs from default interface"]' "$warnings_file" > "${warnings_file}.tmp" && mv "${warnings_file}.tmp" "$warnings_file"
+  fi
+
+  if printf '%s' "$egress_org" | grep -Eiq 'alibaba|amazon|aws|google|microsoft|azure|cloudflare|tencent|huawei|oracle|digitalocean|linode|akamai|vultr|hetzner|ovh|cloud|hosting|data center|datacenter'; then
+    proxy_suspected="true"
+    jq '. + ["egress ASN looks like cloud hosting or proxy"]' "$warnings_file" > "${warnings_file}.tmp" && mv "${warnings_file}.tmp" "$warnings_file"
+  fi
+
+  if [ -n "$egress_country" ] && [ "$egress_country" != "CN" ]; then
+    proxy_suspected="true"
+    jq '. + ["egress country is not CN"]' "$warnings_file" > "${warnings_file}.tmp" && mv "${warnings_file}.tmp" "$warnings_file"
+  fi
+
+  jq -nc \
+    --argjson proxy_suspected "$proxy_suspected" \
+    --arg route_interface "$route_interface" \
+    --arg wan_interface "$default_if" \
+    --arg egress_ip "$egress_ip" \
+    --arg egress_asn "$egress_asn" \
+    --arg egress_country "$egress_country" \
+    --arg egress_org "$egress_org" \
+    --arg egress_region "$egress_region" \
+    --arg egress_city "$egress_city" \
+    --slurpfile warnings "$warnings_file" \
+    '{
+      proxy_suspected: $proxy_suspected,
+      route_interface: $route_interface,
+      wan_interface: $wan_interface,
+      egress_ip: $egress_ip,
+      egress_asn: $egress_asn,
+      egress_country: $egress_country,
+      egress_org: $egress_org,
+      egress_region: $egress_region,
+      egress_city: $egress_city,
+      warnings: ($warnings[0] // [])
+    }'
+}
+
+csv_to_nodes() {
+  result_file="$1"
+  python3 - "$result_file" <<'PY'
+import csv
+import json
+import re
+import sys
+
+path = sys.argv[1]
+
+def norm(value):
+    return (value or "").strip().lower()
+
+def number(value, default=0):
+    try:
+        text = re.sub(r"[^0-9.]+", "", str(value or ""))
+        return float(text) if text else default
+    except ValueError:
+        return default
+
+def pick(row, names, default=""):
+    lowered = {norm(k): v for k, v in row.items()}
+    for name in names:
+        key = norm(name)
+        if key in lowered and str(lowered[key]).strip():
+            return str(lowered[key]).strip()
+    for actual_key, actual_value in lowered.items():
+        if not str(actual_value).strip():
+            continue
+        for name in names:
+            key = norm(name)
+            if key and key in actual_key:
+                return str(actual_value).strip()
+    return default
+
+nodes = []
+with open(path, newline="", encoding="utf-8-sig") as handle:
+    reader = csv.DictReader(handle)
+    for row in reader:
+        ip = pick(row, ["IP 地址", "IP", "ip"])
+        if not ip:
+            continue
+        nodes.append({
+            "ip": ip,
+            "port": int(number(pick(row, ["端口", "port"], "443"), 443)),
+            "latency": number(pick(row, ["平均延迟", "延迟", "latency", "delay"], "0")),
+            "speed": number(pick(row, ["下载速度", "速度", "speed", "download speed"], "0")),
+            "loss": number(pick(row, ["丢包率", "loss", "packet loss"], "0")),
+            "tls": True,
+            "colo": pick(row, ["数据中心", "地区码", "colo", "Colo"]),
+        })
+
+print(json.dumps(nodes, ensure_ascii=False, separators=(",", ":")))
+PY
+}
+
+first_ip_from_csv() {
+  result_file="$1"
+  python3 - "$result_file" <<'PY'
+import csv
+import sys
+
+with open(sys.argv[1], newline="", encoding="utf-8-sig") as handle:
+    reader = csv.DictReader(handle)
+    for row in reader:
+        for key, value in row.items():
+            if key and "ip" in key.lower() and value:
+                print(value.strip())
+                raise SystemExit
+        values = list(row.values())
+        if values:
+            print(str(values[0]).strip())
+            raise SystemExit
+PY
+}
+
+result_file_for_version() {
+  ip_version="$1"
+  if [ "$ip_version" = "v6" ]; then
+    printf '%s/result-v6.csv' "$WORKDIR"
+  else
+    printf '%s/result.csv' "$WORKDIR"
+  fi
+}
+
+ip_file_for_version() {
+  if [ "$1" = "v6" ]; then
+    printf '%s' "$IP_V6_FILE"
+  else
+    printf '%s' "$IP_FILE"
+  fi
+}
+
+run_cfst_for_version() {
+  ip_version="$1"
+  result_file="$(result_file_for_version "$ip_version")"
+  ip_file="$(ip_file_for_version "$ip_version")"
+
+  if [ "$ip_version" = "v6" ] && ! has_ipv6_route; then
+    log "skip IPv6: no IPv6 default route"
+    return 2
+  fi
+  [ -f "$ip_file" ] || die "missing IP file: $ip_file"
+
+  rm -f "$result_file"
+  log "starting cfst for $ip_version with $ip_file"
+  {
+    printf '\n===== %s cfst %s =====\n' "$ip_version" "$(date '+%Y-%m-%d %H:%M:%S%z')"
+    # shellcheck disable=SC2086
+    cfst -f "$ip_file" $CFST_ARGS -url "$DOWNLOAD_URL" -o "$result_file"
+  } >> "$CFST_LOG" 2>&1 || die "cfst failed for $ip_version; see $CFST_LOG"
+
+  [ -f "$result_file" ] || die "cfst did not produce result file: $result_file"
+  first_ip="$(first_ip_from_csv "$result_file")"
+  [ -n "$first_ip" ] || die "cfst result contains no usable IP for $ip_version"
+
+  direct_check="$(detect_direct "$first_ip" "$ip_version")"
+  nodes="$(csv_to_nodes "$result_file")"
+  node_count="$(printf '%s' "$nodes" | jq 'length')"
+  [ "$node_count" -gt 0 ] || die "cfst result contains no nodes for $ip_version"
+
+  proxy_suspected="$(printf '%s' "$direct_check" | jq -r '.proxy_suspected')"
+  if [ "$STRICT_DIRECT" = "1" ] && [ "$proxy_suspected" = "true" ]; then
+    json_set_many \
+      --arg last_run_at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+      --arg ip_version "$ip_version" \
+      --arg result_file "$result_file" \
+      --argjson proxy_suspected "$proxy_suspected" \
+      '.last_run_at=$last_run_at | .last_ip_version=$ip_version | .last_result_file=$result_file | .last_proxy_suspected=$proxy_suspected | .last_upload_skipped="proxy_suspected"'
+    log "skip upload for $ip_version: proxy suspected and STRICT_DIRECT=1"
+    return 0
+  fi
+
+  if [ "$UPLOAD_ENABLED" != "1" ]; then
+    log "test complete for $ip_version; upload disabled"
+    return 0
+  fi
+
+  current_device_id="$(device_id)"
+  current_device_token="$(device_token)"
+  if [ -z "$current_device_id" ] || [ -z "$current_device_token" ]; then
+    register_device
+    current_device_id="$(device_id)"
+    current_device_token="$(device_token)"
+  fi
+
+  nick="$(nickname)"
+  payload_file="${WORKDIR}/upload-${ip_version}.json"
+  jq -nc \
+    --arg nickname "$nick" \
+    --arg device_id "$current_device_id" \
+    --arg device_token "$current_device_token" \
+    --arg device_name "$(hostname_value)" \
+    --arg ip_version "$ip_version" \
+    --argjson direct_check "$direct_check" \
+    --argjson nodes "$nodes" \
+    '{
+      nickname: $nickname,
+      device_id: $device_id,
+      device_token: $device_token,
+      device_name: $device_name,
+      ip_version: $ip_version,
+      direct_check: $direct_check,
+      nodes: $nodes
+    }' > "$payload_file"
+
+  response="$(curl -fsS -X POST "${WORKER_URL%/}/api/public/upload" \
+    -H 'Content-Type: application/json' \
+    --data-binary "@${payload_file}")" || die "upload failed for $ip_version"
+
+  ok="$(printf '%s' "$response" | jq -r '.success // false')"
+  [ "$ok" = "true" ] || die "upload rejected for $ip_version: $response"
+
+  new_device_id="$(printf '%s' "$response" | jq -r '.device_id // empty')"
+  new_device_token="$(printf '%s' "$response" | jq -r '.device_token // empty')"
+  if [ -n "$new_device_id" ] && [ -n "$new_device_token" ]; then
+    json_set_many \
+      --arg nickname "$nick" \
+      --arg device_id "$new_device_id" \
+      --arg device_token "$new_device_token" \
+      '.nickname=$nickname | .device_id=$device_id | .device_token=$device_token'
+  fi
+
+  json_set_many \
+    --arg last_run_at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+    --arg ip_version "$ip_version" \
+    --arg result_file "$result_file" \
+    --argjson proxy_suspected "$proxy_suspected" \
+    '.last_run_at=$last_run_at | .last_ip_version=$ip_version | .last_result_file=$result_file | .last_proxy_suspected=$proxy_suspected | del(.last_upload_skipped)'
+
+  log "upload success for $ip_version; nodes=$node_count proxy_suspected=$proxy_suspected"
+}
+
+run_once() {
+  need_cmd cfst
+  need_cmd curl
+  need_cmd ip
+  need_cmd jq
+  need_cmd python3
+  need_cmd awk
+
+  if [ "$ENABLED" != "1" ]; then
+    log "client disabled; set ENABLED=1 to run"
+    return 0
+  fi
+
+  versions="v4"
+  if [ "$IP_MODE" = "dual" ]; then
+    versions="v4 v6"
+  fi
+
+  success_count=0
+  failed=0
+  for ip_version in $versions; do
+    if run_cfst_for_version "$ip_version"; then
+      success_count=$((success_count + 1))
+    else
+      code="$?"
+      if [ "$code" != "2" ]; then
+        failed=1
+      fi
+    fi
+  done
+
+  [ "$failed" = "0" ] || exit 1
+  [ "$success_count" -gt 0 ] || die "no test completed"
+  log "run complete"
+}
+
+sleep_seconds_until_next_daily() {
+  python3 - "$DAILY_HOUR" "$DAILY_MINUTE" <<'PY'
+from datetime import datetime, timedelta
+import sys
+
+hour = max(0, min(23, int(sys.argv[1] or 3)))
+minute = max(0, min(59, int(sys.argv[2] or 0)))
+now = datetime.now()
+target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+if target <= now:
+    target += timedelta(days=1)
+print(max(1, int((target - now).total_seconds())))
+PY
+}
+
+daemon_loop() {
+  log "daemon started; mode=$SCHEDULE_MODE interval_hours=$INTERVAL_HOURS daily=${DAILY_HOUR}:${DAILY_MINUTE}"
+  while :; do
+    run_once || log "run failed; daemon will continue"
+    if [ "$SCHEDULE_MODE" = "daily" ]; then
+      sleep_seconds="$(sleep_seconds_until_next_daily)"
+    else
+      hours="$(printf '%s' "$INTERVAL_HOURS" | sed 's/[^0-9]//g')"
+      [ -n "$hours" ] || hours=6
+      [ "$hours" -ge 1 ] 2>/dev/null || hours=6
+      sleep_seconds=$((hours * 3600))
+    fi
+    log "sleeping ${sleep_seconds}s"
+    sleep "$sleep_seconds"
+  done
+}
+
+show_status() {
+  ensure_state
+  jq '.' "$STATE_FILE"
+}
+
+case "${1:-run}" in
+  register) register_device ;;
+  run) run_once ;;
+  daemon) daemon_loop ;;
+  status) show_status ;;
+  logs) tail -n "${2:-200}" "$LOG_FILE" "$CFST_LOG" 2>/dev/null || true ;;
+  *)
+    cat >&2 <<EOF
+Usage: $APP_NAME {register|run|daemon|status|logs}
+EOF
+    exit 1
+    ;;
+esac

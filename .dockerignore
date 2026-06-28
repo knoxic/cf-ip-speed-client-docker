@@ -1,0 +1,6 @@
+data
+*.log
+work
+.env
+.git
+.gitignore

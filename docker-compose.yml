@@ -1,0 +1,12 @@
+services:
+  cf-ip-speed-client:
+    build:
+      context: .
+    image: cf-ip-speed-client:local
+    container_name: cf-ip-speed-client
+    network_mode: host
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
